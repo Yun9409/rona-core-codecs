@@ -1,0 +1,33 @@
+{
+  "name": "@rona/core-codecs",
+  "version": "1.0.0",
+  "description": "Character card, preset, lorebook, renderer, and image metadata codecs for RONA-AI",
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc --emitDeclarationOnly && esbuild src/index.ts --bundle --format=esm --platform=neutral --external:react --external:fflate --external:@capacitor/core --outfile=dist/index.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "fflate": "^0.8.3"
+  },
+  "peerDependencies": {},
+  "devDependencies": {
+    "@types/react": "^19.3.3",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
+  }
+}
