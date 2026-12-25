@@ -1202,11 +1202,24 @@ export function sanitizeRisuHtml(html: string): string {
 }
 
 /**
- * Formats narrative text (outside of HTML tags) without breaking CSS Grid/Flex layouts!
+ * Formats narrative text (outside of HTML tags) without breaking CSS Grid/Flex layouts.
  */
-function formatInlineMarkdownHtml(segment: string, alreadyEscaped: boolean): string {
+type InlineMarkdownToken =
+  | { kind: 'text'; value: string }
+  | {
+      kind: 'delim';
+      char: '*' | '_' | '~';
+      len: number;
+      origLen: number;
+      canOpen: boolean;
+      canClose: boolean;
+      beforeTags: string[];
+      afterTags: string[];
+    };
+
+export function formatInlineMarkdownHtml(segment: string, alreadyEscaped: boolean): string {
   const codePlaceholders: string[] = [];
-  let s = segment.replace(/`([^`\n]+)`/g, (_, code: string) => {
+  const s = segment.replace(/`([^`\n]+)`/g, (_, code: string) => {
     const idx = codePlaceholders.length;
     codePlaceholders.push(
       `<code class="kora-md-code">${alreadyEscaped ? code : escapeHtml(code)}</code>`
@@ -1214,17 +1227,150 @@ function formatInlineMarkdownHtml(segment: string, alreadyEscaped: boolean): str
     return `\u0000KORA_CODE_${idx}\u0000`;
   });
 
-  s = s
-    .replace(/\*\*\*([^*\n]+)\*\*\*/g, '<strong><em>$1</em></strong>')
-    .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
-    .replace(/__([^_\n]+)__/g, '<strong>$1</strong>')
-    .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
-    .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?]|$)/g, '$1<em>$2</em>');
+  const tokens: InlineMarkdownToken[] = [];
+  let idx = 0;
+  let textStart = 0;
 
-  return s.replace(/\u0000KORA_CODE_(\d+)\u0000/g, (_, idxStr: string) => codePlaceholders[Number(idxStr)] || '');
+  const flushText = (end: number) => {
+    if (end > textStart) {
+      tokens.push({ kind: 'text', value: s.slice(textStart, end) });
+    }
+  };
+
+  while (idx < s.length) {
+    const ch = s[idx];
+    if (ch === '*') {
+      flushText(idx);
+      let end = idx + 1;
+      while (end < s.length && s[end] === '*') end += 1;
+      const runLen = end - idx;
+      const prevChar = idx > 0 ? s[idx - 1] : '';
+      const nextChar = end < s.length ? s[end] : '';
+      tokens.push({
+        kind: 'delim',
+        char: '*',
+        len: runLen,
+        origLen: runLen,
+        canOpen: nextChar.length > 0 && !/\s/.test(nextChar),
+        canClose: prevChar.length > 0 && !/\s/.test(prevChar),
+        beforeTags: [],
+        afterTags: [],
+      });
+      idx = end;
+      textStart = end;
+      continue;
+    }
+
+    if ((ch === '_' || ch === '~') && s[idx + 1] === ch) {
+      let end = idx + 2;
+      while (end < s.length && s[end] === ch) end += 1;
+      const runLen = end - idx;
+      if (runLen === 2) {
+        flushText(idx);
+        const prevChar = idx > 0 ? s[idx - 1] : '';
+        const nextChar = end < s.length ? s[end] : '';
+        tokens.push({
+          kind: 'delim',
+          char: ch,
+          len: 2,
+          origLen: 2,
+          canOpen: nextChar.length > 0 && !/\s/.test(nextChar),
+          canClose: prevChar.length > 0 && !/\s/.test(prevChar),
+          beforeTags: [],
+          afterTags: [],
+        });
+        idx = end;
+        textStart = end;
+        continue;
+      }
+      idx = end;
+      continue;
+    }
+
+    idx += 1;
+  }
+  flushText(s.length);
+
+  for (let cIdx = 0; cIdx < tokens.length; cIdx += 1) {
+    const closer = tokens[cIdx];
+    if (closer.kind !== 'delim' || !closer.canClose || closer.len === 0) continue;
+
+    while (closer.len > 0) {
+      let foundIdx = -1;
+      for (let oIdx = cIdx - 1; oIdx >= 0; oIdx -= 1) {
+        const opener = tokens[oIdx];
+        if (opener.kind !== 'delim' || !opener.canOpen || opener.len === 0) continue;
+        if (opener.char !== closer.char) continue;
+        if (
+          opener.char === '*' &&
+          (opener.canClose || closer.canOpen) &&
+          (opener.origLen + closer.origLen) % 3 === 0 &&
+          !(opener.origLen % 3 === 0 && closer.origLen % 3 === 0)
+        ) {
+          continue;
+        }
+        foundIdx = oIdx;
+        break;
+      }
+
+      if (foundIdx === -1) break;
+
+      const opener = tokens[foundIdx];
+      if (opener.kind !== 'delim') break;
+
+      let use: number;
+      let openTag: string;
+      let closeTag: string;
+      if (opener.char === '*') {
+        use =
+          opener.len >= 2 && closer.len >= 2 && !(opener.len === 3 && closer.len === 3)
+            ? 2
+            : 1;
+        openTag = use === 2 ? '<strong>' : '<em>';
+        closeTag = use === 2 ? '</strong>' : '</em>';
+      } else if (opener.char === '_') {
+        use = 2;
+        openTag = '<strong>';
+        closeTag = '</strong>';
+      } else {
+        use = 2;
+        openTag = '<del>';
+        closeTag = '</del>';
+      }
+
+      opener.afterTags.unshift(openTag);
+      closer.beforeTags.push(closeTag);
+      opener.len -= use;
+      closer.len -= use;
+
+      for (let k = foundIdx + 1; k < cIdx; k += 1) {
+        const mid = tokens[k];
+        if (mid.kind === 'delim') {
+          mid.canOpen = false;
+          mid.canClose = false;
+        }
+      }
+    }
+  }
+
+  const rendered = tokens
+    .map((tok) => {
+      if (tok.kind === 'text') return tok.value;
+      const literal = tok.len > 0 ? tok.char.repeat(tok.len) : '';
+      return `${tok.beforeTags.join('')}${literal}${tok.afterTags.join('')}`;
+    })
+    .join('');
+
+  return rendered.replace(
+    /\u0000KORA_CODE_(\d+)\u0000/g,
+    (_, idxStr: string) => codePlaceholders[Number(idxStr)] || ''
+  );
 }
 
-function formatBlockMarkdownHtml(text: string, alreadyEscaped: boolean): string {
+const BLOCK_HTML_LINE_RE =
+  /^\s*<\/?(?:div|section|article|header|footer|main|nav|aside|table|thead|tbody|tr|td|th|style|figure|figcaption|details|summary|ul|ol|li|dl|dt|dd|blockquote|pre|hr|h[1-6]|p)\b/i;
+
+export function formatBlockMarkdownHtml(text: string, alreadyEscaped: boolean): string {
   const lines = text.replace(/\r\n/g, '\n').split('\n');
   const out: string[] = [];
   let i = 0;
@@ -1270,10 +1416,11 @@ function formatBlockMarkdownHtml(text: string, alreadyEscaped: boolean): string 
     if (/^\s*(?:&gt;|>)\s?/.test(line)) {
       const qLines: string[] = [];
       while (i < lines.length && /^\s*(?:&gt;|>)\s?/.test(lines[i])) {
-        qLines.push(formatInlineMarkdownHtml(lines[i].replace(/^\s*(?:&gt;|>)\s?/, ''), alreadyEscaped));
+        qLines.push(lines[i].replace(/^\s*(?:&gt;|>)\s?/, ''));
         i += 1;
       }
-      out.push(`<blockquote class="kora-md-quote">${qLines.join('<br />')}</blockquote>`);
+      const qHtml = formatInlineMarkdownHtml(qLines.join('\n'), alreadyEscaped).replace(/\n/g, '<br />');
+      out.push(`<blockquote class="kora-md-quote">${qHtml}</blockquote>`);
       continue;
     }
 
@@ -1297,6 +1444,12 @@ function formatBlockMarkdownHtml(text: string, alreadyEscaped: boolean): string 
       continue;
     }
 
+    if (BLOCK_HTML_LINE_RE.test(line)) {
+      out.push(line);
+      i += 1;
+      continue;
+    }
+
     if (!line.trim()) {
       i += 1;
       continue;
@@ -1311,13 +1464,15 @@ function formatBlockMarkdownHtml(text: string, alreadyEscaped: boolean): string 
       !/^\s*(#{1,4})\s+/.test(lines[i]) &&
       !/^\s*(?:&gt;|>)\s?/.test(lines[i]) &&
       !/^\s*[-*+]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i])
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !BLOCK_HTML_LINE_RE.test(lines[i])
     ) {
-      paraLines.push(formatInlineMarkdownHtml(lines[i], alreadyEscaped));
+      paraLines.push(lines[i]);
       i += 1;
     }
     if (paraLines.length > 0) {
-      out.push(`<p>${paraLines.join('<br />')}</p>`);
+      const paraHtml = formatInlineMarkdownHtml(paraLines.join('\n'), alreadyEscaped).replace(/\n/g, '<br />');
+      out.push(`<p>${paraHtml}</p>`);
     }
   }
 
